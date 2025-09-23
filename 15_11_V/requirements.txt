@@ -1,0 +1,10 @@
+psycopg2>=2.9.10
+aiogram>=3.14.0
+pydantic>=2.0
+pydantic-settings>=2.0
+requests
+BeautifulSoup4
+fake_useragent
+pillow
+apscheduler
+cryptography

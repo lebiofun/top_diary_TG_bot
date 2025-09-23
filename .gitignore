@@ -1,0 +1,9 @@
+/.venv
+/.vs
+/.idea
+15_11_V/.env
+15_11_V/.DS_Store
+/15_11_V/app/__pycache__
+/15_11_V/SelectSchedule
+/15_11_V/images
+.DS_Store
