@@ -6,5 +6,6 @@ CREATE TABLE schedule_bot_users (
     password VARCHAR TEXT,
     telegramid BIGINT,
     notification BOOLEAN,
+    homework_notify BOOLEAN DEFAULT FALSE,
     theme INTEGER DEFAULT 4
 );

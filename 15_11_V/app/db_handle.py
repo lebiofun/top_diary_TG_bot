@@ -47,9 +47,7 @@ def set_user_theme(telegram_id, theme_id: int):
 def get_user_theme(telegram_id) -> int:
     with get_db_connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT theme FROM schedule_bot_users WHERE telegramid = %s
-            """, (telegram_id,))
+            cursor.execute("SELECT theme FROM schedule_bot_users WHERE telegramid = %s", (telegram_id,))
             result = cursor.fetchone()
             if result and result[0]:
                 return result[0]
@@ -127,21 +125,15 @@ def get_user_id():
             userids = [row[0]for row in rows]
             return userids
 
-def notify_user(telegram_id, receive_schedule):
+def notify_user(telegram_id, receive_schedule: bool):
     with get_db_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("""
-                        SELECT notification FROM schedule_bot_users WHERE telegramid = %s
-                    """, (telegram_id,))
-            current_state = cursor.fetchone()
-
-            if current_state[0] == receive_schedule:
-                return "Уведомления уже находятся в этом состоянии."
-            cursor.execute("""
-                        UPDATE schedule_bot_users
-                        SET notification = %s
-                        WHERE telegramid = %s
-                    """, (receive_schedule, telegram_id))
+                UPDATE schedule_bot_users
+                SET notification = %s
+                WHERE telegramid = %s
+            """, (receive_schedule, telegram_id))
+        conn.commit()
 
 
 def get_receive_schedule(telegram_id):
@@ -153,3 +145,21 @@ def get_receive_schedule(telegram_id):
                 return result[0]
             else:
                 False
+
+def get_homework_notify(telegram_id):
+    with get_db_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT homework_notify FROM schedule_bot_users WHERE telegramid = %s", (telegram_id,))
+            result = cursor.fetchone()
+            return result[0] if result else False
+
+
+def set_homework_notify(telegram_id, value: bool):
+    with get_db_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                UPDATE schedule_bot_users
+                SET homework_notify = %s
+                WHERE telegramid = %s
+            """, (value, telegram_id))
+            conn.commit()

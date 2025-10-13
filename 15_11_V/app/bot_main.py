@@ -6,8 +6,8 @@ from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, FSInputFile, Inli
 from datetime import datetime, timedelta
 from apscheduler.triggers.cron import CronTrigger
 from app.settings import settings
-from app.db_handle import get_user_credentials, get_user_id, get_receive_schedule, register_user, delete_user, notify_user, is_user_registered, set_user_theme
-from app.parserdata import generate_weekly_schedule, generate_day_schedule
+from app.db_handle import get_user_credentials, get_user_id, get_receive_schedule, register_user, delete_user, notify_user, is_user_registered, set_user_theme, get_homework_notify, set_homework_notify
+from app.parserdata import generate_weekly_schedule, generate_day_schedule, get_current_group_id,process_homework_data,create_homework_image,get_user_homework, create_homework_image
 import os, asyncio, logging, sys, time, glob
 
 
@@ -101,9 +101,8 @@ async def schedule_menu(message: types.Message):
 
     keyboard = ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="Сегодня")],
-            [KeyboardButton(text="Завтра")],
-          [KeyboardButton(text="На неделю")],
+            [KeyboardButton(text="Сегодня"),KeyboardButton(text="Завтра")],
+            [KeyboardButton(text="На неделю"),KeyboardButton(text="На следующую неделю")],
             [KeyboardButton(text="Назад")]
         ],
         resize_keyboard=True
@@ -121,21 +120,25 @@ async def theme_menu(message: types.Message):
     await message.answer("Выберите тему оформления:", reply_markup=keyboard)
 
 @dp.message(F.text == "Уведомление")
-async def notify_menu(message: types.Message):
+async def toggle_schedule_notify(message: types.Message):
     user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
-    receive_schedule = get_receive_schedule(user_id)
-    if receive_schedule:
-        button_text = "Выключить уведомления"
-        new_receive_schedule = False
-    else:
-        button_text = "Включить уведомления"
-        new_receive_schedule = True
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text=button_text, callback_data=f"toggle_{new_receive_schedule}")]])
-    await message.answer("Выберите опцию для уведомлений:", reply_markup=keyboard)
+    current_state = get_receive_schedule(user_id)
+    new_state = not current_state
+    notify_user(user_id, new_state)
+
+    status_text = "🔔 Уведления включены" if new_state else "🔕 Уведления выключены"
+    await message.answer(status_text)
+
+
+@dp.message(F.text == "Уведомления о ДЗ")
+async def toggle_homework_notify(message: types.Message):
+    user_id = message.from_user.id
+    current_state = get_homework_notify(user_id)
+    new_state = not current_state
+    set_homework_notify(user_id, new_state)
+
+    status_text = "📘 Уведомления о ДЗ включены ✅" if new_state else "📘 Уведомления о ДЗ выключены ❌у"
+    await message.answer(status_text)
 
 @dp.callback_query(lambda c: c.data.startswith("theme_"))
 async def change_theme(callback_query: types.callback_query):
@@ -169,7 +172,7 @@ async def change_theme(callback_query: types.callback_query):
         )
     await bot.send_message(chat_id=user_id, text=f"{warning}Тема успешно изменена, выберите опцию:", reply_markup=keyboard)
 
-
+"""
 @dp.callback_query(lambda c: c.data.startswith("toggle_"))
 async def toggle_notifications(callback_query: types.CallbackQuery):
     user_id = callback_query.from_user.id
@@ -196,7 +199,7 @@ async def toggle_notifications(callback_query: types.CallbackQuery):
             resize_keyboard=True
         )
     await bot.send_message(chat_id=user_id, text=f"{warning}Настройки уведомлений изменены, выберите опцию:", reply_markup=keyboard)
-
+"""
 
 @dp.message(F.text == "Профиль")
 async def profile_menu(message: types.Message):
@@ -217,9 +220,8 @@ async def profile_menu(message: types.Message):
     else:
         keyboard = ReplyKeyboardMarkup(
             keyboard=[
-                [KeyboardButton(text="Уведомление")],
-                [KeyboardButton(text="Удалить аккаунт")],
-                [KeyboardButton(text="Темы")],
+                [KeyboardButton(text="Уведомление"), KeyboardButton(text="Уведомления о ДЗ")],
+                [KeyboardButton(text="Темы"),KeyboardButton(text="Удалить аккаунт")],
                 [KeyboardButton(text="Назад")]
             ],
             resize_keyboard=True
@@ -241,22 +243,40 @@ async def register_user_handler(message: types.Message):
         await message.answer("Вы уже зарегистрированы.")
 
 
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
 @dp.message(F.text == "Удалить аккаунт")
 async def delete_account(message: types.Message):
     user_id = message.from_user.id
     user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
-
-    if is_user_registered(user_id):
-        delete_user(user_id)
-        await message.answer("Ваш аккаунт удален.")
-        user.set_user_id(None)
-        settings.update_credentials(None, None)
-    else:
+    if not is_user_registered(user_id):
         await message.answer("У вас нет зарегистрированного аккаунта.")
-    await cmd_start(message)
+        return
 
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Да, удалить", callback_data="confirm_delete_yes"),
+            InlineKeyboardButton(text="❌ Нет, отмена", callback_data="confirm_delete_no")
+        ]
+    ])
+
+    await message.answer("Вы уверены, что хотите удалить аккаунт?", reply_markup=keyboard)
+
+@dp.callback_query(lambda c: c.data in ["confirm_delete_yes", "confirm_delete_no"])
+async def confirm_delete_account(callback_query: types.CallbackQuery):
+    user_id = callback_query.from_user.id
+
+    if callback_query.data == "confirm_delete_yes":
+        if is_user_registered(user_id):
+            delete_user(user_id)
+            user.set_user_id(None)
+            settings.update_credentials(None, None)
+            await callback_query.message.edit_text("✅ Ваш аккаунт был удалён.")
+            await cmd_start(callback_query.message)
+        else:
+            await callback_query.message.edit_text("⚠️ Аккаунт не найден.")
+    else:
+        await callback_query.message.edit_text("Удаление отменено.")
 
 async def send_schedule(bot: Bot, user_id: int):
     today = (datetime.now()).strftime('%Y-%m-%d')
@@ -273,6 +293,75 @@ async def send_schedule(bot: Bot, user_id: int):
             os.remove(json_path)
     else:
         await bot.send_message(chat_id=user_id, text="Извините, не удалось сгенерировать расписание.", disable_notification=True)
+
+async def send_overdue_homework(bot, user_id, login, password):
+    homework_list = await get_user_homework(user_id)
+    if not homework_list:
+        return
+
+    today = datetime.today().date()
+    overdue = [
+        hw for hw in homework_list
+        if hw.get("completion_time")
+        and datetime.strptime(hw["completion_time"], "%Y-%m-%d").date() < today
+    ]
+
+    if not overdue:
+        return
+
+    output_dir = "./SelectSchedule/"
+    os.makedirs(output_dir, exist_ok=True)
+    output_file = os.path.join(output_dir, f"overdue_{user_id}.png")
+    create_homework_image(overdue, output_file, user_id=user_id)
+
+    if os.path.exists(output_file):
+        try:
+            image = FSInputFile(output_file)
+            await bot.send_photo(
+                chat_id=user_id,
+                photo=image,
+                caption="⚠️ У вас есть просроченные домашние задания!"
+            )
+            os.remove(output_file)
+        except Exception as e:
+            print(f"Ошибка при отправке {user_id}: {e}")
+
+
+@dp.message(F.text == "Уведомления о ДЗ тест")
+async def test_homework_notify(message: types.Message):
+    """Тест уведомления с генерацией изображения ДЗ."""
+    user_id = message.from_user.id
+    user.set_user_id(user_id)
+
+    login, password = get_log_pass()
+    settings.update_credentials(login, password)
+
+    # Получаем список домашних заданий
+    homework_data = await get_user_homework(user_id)
+    if not homework_data:
+        await message.answer("📭 Нет доступных ДЗ.")
+        return
+
+    # Генерируем картинку с ближайшими дедлайнами
+    output_dir = "./SelectSchedule/"
+    os.makedirs(output_dir, exist_ok=True)
+    output_file = os.path.join(output_dir, f"homework_{user_id}.png")
+
+    try:
+        # days_before=3 → покажет ДЗ, дедлайн которых через ≤3 дня
+        image_path = create_homework_image(homework_data, output_file, days_before=3, limit=4, user_id=user_id)
+        if not image_path or not os.path.exists(image_path):
+            await message.answer("⚠️ Не удалось сгенерировать изображение ДЗ.")
+            return
+        await message.answer("📝 Домашние задания с ближайшими дедлайнами:")
+        image = FSInputFile(image_path)
+        await message.answer_photo(photo=image)
+
+        os.remove(image_path)
+
+    except Exception as e:
+        print(f"Ошибка при генерации картинки ДЗ: {e}")
+        await message.answer("⚠️ Ошибка при генерации изображения.")
 
 
 @dp.message(F.text == "Сегодня")
@@ -298,6 +387,10 @@ async def today_image(message: types.Message):
             os.remove(json_path)
     else:
         await message.answer("Извините, не удалось сгенерировать расписание.")
+async def schedule_homework_notifications():
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(send_overdue_homework_to_users, trigger=CronTrigger(hour=19, minute=0))
+    scheduler.start()
 
 # Планировщик для ежедневной отправки расписания
 async def schedule_daily_message():
@@ -306,7 +399,6 @@ async def schedule_daily_message():
     scheduler.start()
 
 async def send_schedule_to_users():
-
     today = datetime.now()
     if today.weekday() >= 5:  # 5 = Saturday, 6 = Sunday
         return
@@ -314,7 +406,17 @@ async def send_schedule_to_users():
     for user_id in user_ids:
         user.set_user_id(user_id)
         await send_schedule(bot, user_id)
-# Запуск планировщика в фоне
+
+async def send_overdue_homework_to_users():
+    user_ids = get_user_id()# Получаем список пользователей
+
+    for user_id in user_ids:
+        if not get_receive_schedule(user_id):
+            continue
+        user.set_user_id(user_id)
+        login, password = get_log_pass()
+        settings.update_credentials(login, password)
+        await send_overdue_homework(bot, user_id, login, password)
 
 
 @dp.message(F.text == "Завтра")
@@ -373,7 +475,7 @@ async def whole_week(message: types.Message):
     user.set_user_id(user_id)
     login, password = get_log_pass()
     settings.update_credentials(login, password)
-    generate_weekly_schedule(str(user_id))
+    generate_weekly_schedule(user_id)
 
     current_dir = os.getcwd()
     image_path = os.path.join(current_dir, "images", f"weekly_schedule_{user_id}.png")
@@ -389,7 +491,29 @@ async def whole_week(message: types.Message):
     finally:
         cleanup_files(current_dir, user_id)
 
+@dp.message(F.text == "На следующую неделю")
+async def whole_week(message: types.Message):
+    if await check_cooldown(message, "На следующую неделю"):
+        return
+    user_id = message.from_user.id
+    user.set_user_id(user_id)
+    login, password = get_log_pass()
+    settings.update_credentials(login, password)
+    generate_weekly_schedule(str(user_id), next_week=True)
 
+    current_dir = os.getcwd()
+    image_path = os.path.join(current_dir, "images", f"weekly_schedule_{user_id}.png")
+
+    try:
+        if os.path.exists(image_path):
+            image = FSInputFile(image_path)
+            await message.answer_photo(photo=image)
+        else:
+            await message.answer("Ошибка отправки фото")
+    except Exception as e:
+        await message.answer(f"Ошибка отправки фото")
+    finally:
+        cleanup_files(current_dir, user_id)
 
 @dp.message()
 async def process_registration(message: types.Message):
@@ -411,6 +535,7 @@ async def process_registration(message: types.Message):
             del registration_data[user_id]
             await cmd_start(message)
 async def startup(dp: Dispatcher):
+    await schedule_homework_notifications()
     await schedule_daily_message()
     await dp.start_polling(bot)
 

@@ -8,3 +8,5 @@ fake_useragent
 pillow
 apscheduler
 cryptography
+aiohttp
+asyncio
