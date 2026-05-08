@@ -1,40 +1,106 @@
+DEFAULT_SCHEDULE_LOGIN = ""
+DEFAULT_SCHEDULE_PASSWORD = ""
+PUBLIC_SCHEDULE_COMMANDS = {
+    "Сегодня", "Завтра", "На неделю", "На следующую неделю",
+    "Назад", "Расписание","start","/start","/start@time_table_test_bot","start@time_table_test_bot"
+}
+
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
 from aiogram import Bot, Dispatcher, types, F
+from aiogram.enums import ChatType
 from aiogram.client import bot
 from aiogram.filters.command import Command
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, FSInputFile, CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
+
 from datetime import datetime, timedelta
+
 from apscheduler.triggers.cron import CronTrigger
+
 from app.settings import settings
-from app.db_handle import get_user_credentials, get_user_id, get_receive_schedule, register_user, delete_user, notify_user, is_user_registered, set_user_theme, get_homework_notify, set_homework_notify
-from app.parserdata import generate_weekly_schedule, generate_day_schedule, get_current_group_id,process_homework_data,create_homework_image,get_user_homework, create_homework_image
-import os, asyncio, logging, sys, time, glob
 
+from db.repositories.user_settings import (get_receive_schedule,notify_user,get_homework_notify,
+                                   set_homework_notify,set_user_theme)
+from db.repositories.users import (create_user,
+                                   get_user_credentials,
+                                   get_user_id,
 
-bot_token = settings.TOKEN
-bot = Bot(token=bot_token)
-dp = Dispatcher()
+                                   delete_user,
+
+                                   is_user_registered,
+                                   )
+
+from app.parserdata import (generate_weekly_schedule,
+                            generate_day_schedule,
+                            process_homework_data,
+                            create_homework_image,
+                            get_user_homework,
+                            create_homework_image)
+
+import os, asyncio, sys, time, glob, psycopg2
+
+from concurrent.futures import ProcessPoolExecutor
+
+from typing import Optional, Tuple
+
+from db.repositories.users import get_user_by_telegram_id
+from db.repositories.user_settings import update_notifications
+from db.repositories.users import is_user_exists
+
+from app.logger import logger
+
+bot_token = getattr(settings, "TOKEN", None) or os.getenv("TOKEN") or os.getenv("BOT_TOKEN")
+if not bot_token:
+    logger.warning("BOT_TOKEN not found — бот будет работать в ограниченном режиме (без polling).")
+    bot = None
+    dp = Dispatcher()
+else:
+    bot = Bot(token=bot_token)
+    dp = Dispatcher()
+
 registration_data = {}
-COOLDOWN_DURATION = 5
+COOLDOWN_DURATION = 1
 button_cooldowns = {}
+scheduler = AsyncIOScheduler()
+image_executor = ProcessPoolExecutor(max_workers=1)
+
+async def run_blocking_in_process(func, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(image_executor, lambda: func(*args, **kwargs))
 
 
-class User:
-    def __init__(self):
-        self._user_id = None
-    def set_user_id(self, user_id):
-        self._user_id = user_id
-    def get_user_id(self):
-        return self._user_id
-user = User()
+def get_credentials_for_schedule(user_id: int):
+    try:
+        if user_id is None:
+            return DEFAULT_SCHEDULE_LOGIN, DEFAULT_SCHEDULE_PASSWORD
+
+        if is_user_registered(user_id):
+            creds = get_user_credentials(user_id)
+            if creds and creds[0] and creds[1]:
+                return creds  # (login, password)
+        # fallback to default
+        return DEFAULT_SCHEDULE_LOGIN, DEFAULT_SCHEDULE_PASSWORD
+    except Exception as e:
+        logger.exception("get_credentials_for_schedule error: %s", e)
+        return DEFAULT_SCHEDULE_LOGIN, DEFAULT_SCHEDULE_PASSWORD
 
 
-def get_log_pass():
-    __tg_id = user.get_user_id()
-    if __tg_id is None or not is_user_registered(__tg_id):
+async def start_registration(chat_target, user_id):
+    registration_data[user_id] = {"step": "login"}
+    if hasattr(chat_target, "chat"):
+        target = chat_target.chat.id
+    else:
+        target = chat_target
+    await bot.send_message(chat_id=target, text="Вы не зарегистрированы. Пожалуйста, введите ваш логин для регистрации:")
+
+def get_log_pass(user_id: int):
+    if not is_user_exists(user_id):
         return None, None
-    log, pasw = get_user_credentials(__tg_id)
-    return log, pasw
+    usertg = get_user_by_telegram_id(user_id)
+    if not usertg:
+        return None, None
+    return usertg["login"], usertg["password"]
 
 
 def is_button_on_cooldown(user_id: int, button_text: str) -> bool:
@@ -59,45 +125,189 @@ async def check_cooldown(message: types.Message, button_text: str) -> bool:
     return False
 
 
+
+def get_reply_keyboard(is_registered: bool):
+    builder = ReplyKeyboardBuilder()
+    if not is_registered:
+        builder.button(text="Расписание")
+        builder.button(text="Зарегистрироваться")
+    else:
+        builder.button(text="Расписание")
+        builder.button(text="Профиль")
+    builder.adjust(1)
+    return builder.as_markup(resize_keyboard=True)
+
+def get_inline_keyboard(is_registered: bool):
+    builder = InlineKeyboardBuilder()
+    if not is_registered:
+        builder.button(text="📅 Расписание", callback_data="menu_schedule")
+        builder.button(text="📝 Зарегистрироваться", callback_data="register")
+    else:
+        builder.button(text="📅 Расписание", callback_data="menu_schedule")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+@dp.callback_query(F.data == "menu_schedule")
+async def inline_schedule_menu(callback: types.CallbackQuery):
+    await callback.answer()
+    await callback.message.edit_text("Выберите опцию расписания:", reply_markup=get_schedule_inline_menu())
+
+def get_schedule_inline_menu():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="📅 Сегодня", callback_data="schedule_today")
+    builder.button(text="📅 Завтра", callback_data="schedule_tomorrow")
+    builder.button(text="📅 На неделю", callback_data="schedule_week")
+    builder.button(text="📅 На след. неделю", callback_data="schedule_next_week")
+    builder.button(text="◀️ Назад", callback_data="menu_back")
+    builder.adjust(2, 2, 1)
+    return builder.as_markup()
+#=====ТЕКСТОВЫЕ КОМАНДЫ=====
+@dp.message(F.text == "Сегодня")
+async def today_image(message: types.Message):
+    await generate_schedule_response(message, "today", message.from_user.id)
+
+@dp.message(F.text == "Завтра")
+async def tomorrow_image(message: types.Message):
+    await generate_schedule_response(message, "tomorrow", message.from_user.id)
+
+@dp.message(F.text == "На неделю")
+async def week_image(message: types.Message):
+    await generate_schedule_response(message, "week", message.from_user.id)
+
+@dp.message(F.text == "На следующую неделю")
+async def next_week_image(message: types.Message):
+    await generate_schedule_response(message, "next_week", message.from_user.id)
+#=====INLINE-КНОПКИ=====
+@dp.callback_query(F.data == "schedule_today")
+async def today_callback(callback: types.CallbackQuery):
+    await generate_schedule_response(callback, "today", callback.from_user.id)
+
+@dp.callback_query(F.data == "schedule_tomorrow")
+async def tomorrow_callback(callback: types.CallbackQuery):
+    await generate_schedule_response(callback, "tomorrow", callback.from_user.id)
+
+@dp.callback_query(F.data == "schedule_week")
+async def week_callback(callback: types.CallbackQuery):
+    await generate_schedule_response(callback, "week", callback.from_user.id)
+
+@dp.callback_query(F.data == "schedule_next_week")
+async def next_week_callback(callback: types.CallbackQuery):
+    await generate_schedule_response(callback, "next_week", callback.from_user.id)
+@dp.callback_query(F.data == "menu_schedule")
+async def inline_schedule_menu(callback: types.CallbackQuery):
+    await callback.answer()
+    await callback.message.edit_text(
+        "Выберите опцию расписания:",
+        reply_markup=get_schedule_inline_menu()
+    )
+
+@dp.callback_query(F.data == "menu_back")
+async def inline_go_back(callback: types.CallbackQuery):
+    await callback.answer()
+    user_id = callback.from_user.id
+    registered = is_user_registered(user_id)
+    await callback.message.edit_text(
+        "Выберите опцию:" + (
+            "\n\n⚠️ Внимание: Вы не зарегистрированы. Некоторые функции могут быть недоступны." if not registered else ""),
+        reply_markup=get_inline_keyboard(registered)
+    )
+
+async def generate_schedule_response(update: types.Message or types.CallbackQuery,period_type: str, telegram_id: int):
+    if isinstance(update, types.CallbackQuery):
+        try:
+            await update.message.edit_reply_markup(reply_markup=None)
+        except:
+            pass
+        message = update.message
+        is_callback = True
+    else:
+        message = update
+        is_callback = False
+
+    # Проверка cooldown (если нужно для всех типов)
+    if await check_cooldown(message, period_type.capitalize()):
+        if is_callback:
+            await update.answer()
+        return
+
+    # Проверка контекста пользователя
+    _, chat_type, registered = await get_user_context(message)
+    message_text = getattr(message, "text", "") or ""
+
+    if chat_type == "private" and not registered and message_text not in PUBLIC_SCHEDULE_COMMANDS:
+        await start_registration(message, telegram_id)
+        if is_callback:
+            await update.answer()
+        return
+
+    if period_type == "today":
+        date = datetime.now().strftime('%Y-%m-%d')
+        image_path = generate_day_schedule(date, telegram_id=telegram_id)
+    elif period_type == "tomorrow":
+        tomorrow = (datetime.now() + timedelta(days=1)).strftime('%Y-%m-%d')
+        image_path = generate_day_schedule(tomorrow, telegram_id=telegram_id)
+    elif period_type == "week":
+        image_path = os.path.join(os.getcwd(), "images", f"weekly_schedule_{telegram_id}.png")
+        generate_weekly_schedule(telegram_id)
+    elif period_type == "next_week":
+        image_path = os.path.join(os.getcwd(), "images", f"weekly_schedule_{telegram_id}.png")
+        generate_weekly_schedule(telegram_id, next_week=True)
+    else:
+        await message.answer("Неизвестный тип расписания")
+        if is_callback:
+            await update.answer()
+        return
+
+    # Отправка результата
+    if image_path and os.path.exists(image_path):
+        image = FSInputFile(image_path)
+        await message.answer_photo(photo=image)
+        if is_callback:
+            await message.answer(reply_markup=get_schedule_inline_menu(), text="Выберите опцию расписания:")
+        json_path = image_path.rsplit('.', 1)[0] + '.json'
+        if os.path.exists(json_path):
+            os.remove(image_path)
+            os.remove(json_path)
+    else:
+        await message.answer(text="Извините, не удалось сгенерировать расписание.")
+
+    # Для callback обязательно вызываем answer()
+    if is_callback:
+        await update.answer()
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
-    user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
+    user_id, chat_type, registered = await get_user_context(message)
+
+    message_text = getattr(message, "text", "") or ""
+    if chat_type == "private" and not registered and message_text not in PUBLIC_SCHEDULE_COMMANDS:
+        await start_registration(message, user_id)
+        return
+
+    if message.chat.type in [ChatType.PRIVATE]:
+        keyboard = get_reply_keyboard(is_user_registered(user_id))
+        keyboard_type = "reply"
+    else:
+        keyboard = get_inline_keyboard(is_user_registered(user_id))
+        keyboard_type = "inline"
     if not is_user_registered(user_id):
         warning = "⚠️ Внимание: Вы не зарегистрированы. Некоторые функции могут быть недоступны.\n\n"
-        keyboard = ReplyKeyboardMarkup(
-            keyboard=[
-                [KeyboardButton(text="Зарегистрироваться")]
-            ],resize_keyboard=True
-        )
     else:
         warning = ""
-        keyboard = ReplyKeyboardMarkup(
-            keyboard=[
-            [KeyboardButton(text="Расписание")],
-            [KeyboardButton(text="Профиль")]
-        ],resize_keyboard=True)
-    await message.answer(f"{warning}Выберите опцию:", reply_markup=keyboard)
-
+    await message.answer(
+        f"{warning}Выберите опцию:",
+        reply_markup=keyboard
+    )
 
 @dp.message(F.text == "Назад")
 async def go_back(message: types.Message):
     user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
-
     await cmd_start(message)
-
 
 @dp.message(F.text == "Расписание")
 async def schedule_menu(message: types.Message):
     user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
 
     keyboard = ReplyKeyboardMarkup(
         keyboard=[
@@ -120,25 +330,118 @@ async def theme_menu(message: types.Message):
     await message.answer("Выберите тему оформления:", reply_markup=keyboard)
 
 @dp.message(F.text == "Уведомление")
-async def toggle_schedule_notify(message: types.Message):
+async def notify_menu(message: types.Message):
     user_id = message.from_user.id
-    current_state = get_receive_schedule(user_id)
-    new_state = not current_state
-    notify_user(user_id, new_state)
+    receive_schedule = get_receive_schedule(user_id)
+    if receive_schedule:
+        button_text = "Выключить уведомления"
+        new_state = False
+    else:
+        button_text = "Включить уведомления"
+        new_state = True
 
-    status_text = "🔔 Уведления включены" if new_state else "🔕 Уведления выключены"
-    await message.answer(status_text)
-
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=button_text, callback_data=f"toggle_{new_state}")]]
+    )
+    await message.answer("Выберите опцию для уведомлений:", reply_markup=keyboard)
 
 @dp.message(F.text == "Уведомления о ДЗ")
-async def toggle_homework_notify(message: types.Message):
+async def notify_homework_menu(message: types.Message):
     user_id = message.from_user.id
-    current_state = get_homework_notify(user_id)
-    new_state = not current_state
-    set_homework_notify(user_id, new_state)
+    current = get_homework_notify(user_id)
+    if current:
+        btn = "Выключить уведомления о ДЗ"
+        new_state = False
+    else:
+        btn = "Включить уведомления о ДЗ"
+        new_state = True
 
-    status_text = "📘 Уведомления о ДЗ включены ✅" if new_state else "📘 Уведомления о ДЗ выключены ❌у"
-    await message.answer(status_text)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=btn, callback_data=f"toggle_hw_{new_state}")]]
+    )
+    await message.answer("Настройка уведомлений о ДЗ:", reply_markup=keyboard)
+
+@dp.callback_query(lambda c: c.data.startswith("toggle_hw_"))
+async def toggle_homework_notifications(callback_query: types.CallbackQuery):
+    user_id, chat_type, registered = await get_user_context(callback_query)
+    new_state_str = callback_query.data.rsplit("_", 1)[-1]
+    new_state = new_state_str == "True"
+    if chat_type != "private":
+        if not registered:
+            await callback_query.answer(
+                "Регистрация и управление настройками доступны только в личных сообщениях. Нажмите, чтобы перейти в ЛС.",
+                show_alert=True
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Перейти в ЛС для регистрации", url=f"https://t.me/{BOT_USERNAME}?start=register")]
+            ])
+            if callback_query.message:
+                try:
+                    await callback_query.message.reply(f"{callback_query.from_user.first_name}, проверьте ЛС бота для регистрации.", reply_markup=kb)
+                except Exception as n:
+                    logger.exception(f"[bot_main]Не удалось отправить reply с deep-link в группу: {n}")
+            return
+        ok = False
+        try:
+            ok = set_homework_notify(user_id, new_state)
+        except Exception as n:
+            logger.exception(f"[bot_main]Ошибка set_homework_notify{n}")
+
+        # уведомляем пользователя в личке
+        try:
+            await bot.send_message(chat_id=user_id, text=f"Уведомления о ДЗ {'включены' if new_state else 'выключены'}")
+        except Exception:
+            logger.exception("Не удалось отправить подтверждение в ЛС.")
+        # краткий ответ в виде alert, чтобы не мусорить чат
+        try:
+            await callback_query.answer("Я отправил подтверждение в личные сообщения.", show_alert=True)
+        except Exception:
+            pass
+        try:
+            if callback_query.message:
+                await bot.delete_message(chat_id=callback_query.message.chat.id, message_id=callback_query.message.message_id)
+        except Exception:
+            pass
+
+        return
+    # ------------------------
+    # private chat — обычный путь
+    # ------------------------
+    try:
+        ok = set_homework_notify(user_id, new_state)
+    except Exception:
+        logger.exception("Ошибка set_homework_notify")
+
+    # Ответ пользователю в private
+    try:
+        await callback_query.answer(f"Уведомления о ДЗ {'включены' if new_state else 'выключены'}")
+    except Exception:
+        pass
+    # Попытка удалить сообщение с кнопками (обычно это сообщение в private)
+    try:
+        if callback_query.message:
+            await bot.delete_message(chat_id=callback_query.message.chat.id, message_id=callback_query.message.message_id)
+    except Exception:
+        pass
+    try:
+        if not is_user_registered(user_id):
+            warning = "⚠️ Внимание: Вы не зарегистрированы.\n\n"
+            keyboard = ReplyKeyboardMarkup(
+                keyboard=[[KeyboardButton(text="Зарегистрироваться")]],
+                resize_keyboard=True
+            )
+        else:
+            warning = ""
+            keyboard = ReplyKeyboardMarkup(
+                keyboard=[
+                    [KeyboardButton(text="Расписание")],
+                    [KeyboardButton(text="Профиль")]
+                ],
+                resize_keyboard=True
+            )
+        await bot.send_message(chat_id=user_id, text=f"{warning}Настройки уведомлений изменены, выберите опцию:", reply_markup=keyboard)
+    except Exception:
+        logger.exception("Не удалось отправить меню после toggle_hw_")
 
 @dp.callback_query(lambda c: c.data.startswith("theme_"))
 async def change_theme(callback_query: types.callback_query):
@@ -149,7 +452,6 @@ async def change_theme(callback_query: types.callback_query):
     set_user_theme(user_id, theme_id)
 
     await callback_query.answer(f"Тема №{theme_id} установлена")
-    time.sleep(0.5)
     await bot.delete_message(chat_id=user_id, message_id=callback_query.message.message_id)
 
     # Клавиатура как у toggle_notifications
@@ -172,41 +474,9 @@ async def change_theme(callback_query: types.callback_query):
         )
     await bot.send_message(chat_id=user_id, text=f"{warning}Тема успешно изменена, выберите опцию:", reply_markup=keyboard)
 
-"""
-@dp.callback_query(lambda c: c.data.startswith("toggle_"))
-async def toggle_notifications(callback_query: types.CallbackQuery):
-    user_id = callback_query.from_user.id
-    new_receive_schedule = callback_query.data.split("_")[1] == "True"
-    notify_user(user_id, new_receive_schedule)
-    await callback_query.answer(f"Уведомления {'включены' if new_receive_schedule else 'выключены'}")
-    time.sleep(0.5)
-    await bot.delete_message(chat_id=user_id, message_id=callback_query.message.message_id)
-    if not is_user_registered(user_id):
-        warning = "⚠️ Внимание: Вы не зарегистрированы. Некоторые функции могут быть недоступны.\n\n"
-        keyboard = ReplyKeyboardMarkup(
-            keyboard=[
-                [KeyboardButton(text="Зарегистрироваться")]
-            ],
-            resize_keyboard=True
-        )
-    else:
-        warning = ""
-        keyboard = ReplyKeyboardMarkup(
-            keyboard=[
-                [KeyboardButton(text="Расписание")],
-                [KeyboardButton(text="Профиль")]
-            ],
-            resize_keyboard=True
-        )
-    await bot.send_message(chat_id=user_id, text=f"{warning}Настройки уведомлений изменены, выберите опцию:", reply_markup=keyboard)
-"""
-
 @dp.message(F.text == "Профиль")
 async def profile_menu(message: types.Message):
     user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
 
     if not is_user_registered(user_id):
         keyboard = ReplyKeyboardMarkup(
@@ -228,27 +498,53 @@ async def profile_menu(message: types.Message):
         )
         await message.answer("Выберите действие с профилем:", reply_markup=keyboard)
 
+BOT_USERNAME = "Top_Time_Table_Bot"
+
+
+
+async def get_user_context(obj) -> Tuple[int, Optional[str], bool]:
+    if isinstance(obj, CallbackQuery):
+        user = obj.from_user
+        msg = obj.message
+        chat_type = msg.chat.type if msg else None
+    elif isinstance(obj, Message):
+        user = obj.from_user
+        msg = obj
+        chat_type = msg.chat.type
+    else:
+        raise ValueError("obj must be Message or CallbackQuery")
+
+    user_id = user.id
+    registered = is_user_registered(user_id)
+    return user_id, chat_type, registered
 
 @dp.message(F.text == "Зарегистрироваться")
-async def register_user_handler(message: types.Message):
-    user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
-
-    if not is_user_registered(user_id):
-        await message.answer("Пожалуйста, введите ваш логин:")
-        registration_data[user_id] = {"step": "login"}
+async def start_register(message: types.Message):
+    if message.chat.type != "private":
+        # в группе: напомним, и предложим ссылку
+        bot_username = BOT_USERNAME
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="Перейти в ЛС для регистрации", url=f"https://t.me/{bot_username}?start=register")]
+            ]
+        )
+        # можно отправить короткое сообщение в чат
+        await message.reply(f"{message.from_user.mention()}, регистрация доступна только в личных сообщениях. Откройте ЛС с ботом и нажмите кнопку.", reply_markup=kb)
+        return
     else:
-        await message.answer("Вы уже зарегистрированы.")
+        user_id = message.from_user.id
+
+        if not is_user_registered(user_id):
+            await message.answer("Пожалуйста, введите ваш логин:")
+            registration_data[user_id] = {"step": "login"}
+        else:
+            await message.answer("Вы уже зарегистрированы.")
 
 
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 @dp.message(F.text == "Удалить аккаунт")
 async def delete_account(message: types.Message):
     user_id = message.from_user.id
-    user.set_user_id(user_id)
     if not is_user_registered(user_id):
         await message.answer("У вас нет зарегистрированного аккаунта.")
         return
@@ -269,8 +565,6 @@ async def confirm_delete_account(callback_query: types.CallbackQuery):
     if callback_query.data == "confirm_delete_yes":
         if is_user_registered(user_id):
             delete_user(user_id)
-            user.set_user_id(None)
-            settings.update_credentials(None, None)
             await callback_query.message.edit_text("✅ Ваш аккаунт был удалён.")
             await cmd_start(callback_query.message)
         else:
@@ -280,8 +574,6 @@ async def confirm_delete_account(callback_query: types.CallbackQuery):
 
 async def send_schedule(bot: Bot, user_id: int):
     today = (datetime.now()).strftime('%Y-%m-%d')
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
 
     image_path = generate_day_schedule(today)
     if image_path and os.path.exists(image_path):
@@ -294,7 +586,7 @@ async def send_schedule(bot: Bot, user_id: int):
     else:
         await bot.send_message(chat_id=user_id, text="Извините, не удалось сгенерировать расписание.", disable_notification=True)
 
-async def send_overdue_homework(bot, user_id, login, password):
+async def send_overdue_homework(bot, user_id):
     homework_list = await get_user_homework(user_id)
     if not homework_list:
         return
@@ -312,7 +604,7 @@ async def send_overdue_homework(bot, user_id, login, password):
     output_dir = "./SelectSchedule/"
     os.makedirs(output_dir, exist_ok=True)
     output_file = os.path.join(output_dir, f"overdue_{user_id}.png")
-    create_homework_image(overdue, output_file, user_id=user_id)
+    await run_blocking_in_process(create_homework_image, overdue, output_file, user_id=user_id)
 
     if os.path.exists(output_file):
         try:
@@ -324,17 +616,12 @@ async def send_overdue_homework(bot, user_id, login, password):
             )
             os.remove(output_file)
         except Exception as e:
-            print(f"Ошибка при отправке {user_id}: {e}")
+            logger.error(f"Ошибка при отправке {user_id}: {e}")
 
 
 @dp.message(F.text == "Уведомления о ДЗ тест")
 async def test_homework_notify(message: types.Message):
-    """Тест уведомления с генерацией изображения ДЗ."""
     user_id = message.from_user.id
-    user.set_user_id(user_id)
-
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
 
     # Получаем список домашних заданий
     homework_data = await get_user_homework(user_id)
@@ -349,7 +636,7 @@ async def test_homework_notify(message: types.Message):
 
     try:
         # days_before=3 → покажет ДЗ, дедлайн которых через ≤3 дня
-        image_path = create_homework_image(homework_data, output_file, days_before=3, limit=4, user_id=user_id)
+        image_path = await run_blocking_in_process(create_homework_image, homework_data, output_file, days_before=3, limit=4, user_id=user_id)
         if not image_path or not os.path.exists(image_path):
             await message.answer("⚠️ Не удалось сгенерировать изображение ДЗ.")
             return
@@ -360,86 +647,29 @@ async def test_homework_notify(message: types.Message):
         os.remove(image_path)
 
     except Exception as e:
-        print(f"Ошибка при генерации картинки ДЗ: {e}")
+        logger.error(f"Ошибка при генерации картинки ДЗ: {e}")
         await message.answer("⚠️ Ошибка при генерации изображения.")
 
-
-@dp.message(F.text == "Сегодня")
-async def today_image(message: types.Message):
-    if await check_cooldown(message, "Сегодня"):
-        return
-
-    user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
-
-    today = datetime.now().strftime('%Y-%m-%d')
-    image_path = generate_day_schedule(today, user_id=user_id)
-
-    if image_path and os.path.exists(image_path):
-        image = FSInputFile(image_path)
-        await message.answer_photo(photo=image)
-
-        json_path = image_path.rsplit('.', 1)[0] + '.json'
-        if os.path.exists(json_path):
-            os.remove(image_path)
-            os.remove(json_path)
-    else:
-        await message.answer("Извините, не удалось сгенерировать расписание.")
-async def schedule_homework_notifications():
-    scheduler = AsyncIOScheduler()
-    scheduler.add_job(send_overdue_homework_to_users, trigger=CronTrigger(hour=19, minute=0))
-    scheduler.start()
-
-# Планировщик для ежедневной отправки расписания
-async def schedule_daily_message():
-    scheduler = AsyncIOScheduler()
-    scheduler.add_job(send_schedule_to_users,trigger=CronTrigger(day_of_week='mon-fri', hour=settings.NOTIFY_HOUR, minute=settings.NOTIFY_MINUTE))
-    scheduler.start()
-
 async def send_schedule_to_users():
+    if bot is None:
+        logger.warning("Skipping send_schedule_to_users — bot not created (no token).")
+        return
     today = datetime.now()
     if today.weekday() >= 5:  # 5 = Saturday, 6 = Sunday
         return
     user_ids = get_user_id()  # Получаем список пользователей
     for user_id in user_ids:
-        user.set_user_id(user_id)
         await send_schedule(bot, user_id)
 
 async def send_overdue_homework_to_users():
+    if bot is None:
+        logger.warning("Skipping send_overdue_homework_to_users — bot not created (no token).")
+        return
     user_ids = get_user_id()# Получаем список пользователей
 
     for user_id in user_ids:
         if not get_receive_schedule(user_id):
             continue
-        user.set_user_id(user_id)
-        login, password = get_log_pass()
-        settings.update_credentials(login, password)
-        await send_overdue_homework(bot, user_id, login, password)
-
-
-@dp.message(F.text == "Завтра")
-async def tomorrow_image(message: types.Message):
-
-    if await check_cooldown(message, "Завтра"):
-        return
-    user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
-
-    tomorrow = (datetime.now() + timedelta(days=1)).strftime('%Y-%m-%d')
-    image_path = generate_day_schedule(tomorrow, user_id=user_id)
-    if image_path and os.path.exists(image_path):
-        image = FSInputFile(image_path)
-        await message.answer_photo(photo=image)
-        json_path = image_path.rsplit('.', 1)[0] + '.json'
-        if os.path.exists(json_path):
-            os.remove(image_path)
-            os.remove(json_path)
-    else:
-        await message.answer("Извините, не удалось сгенерировать расписание.")
 
 def cleanup_files(current_dir, user_id):
     try:
@@ -464,83 +694,122 @@ def cleanup_files(current_dir, user_id):
                 if os.path.exists(file):
                     os.remove(file)
     except Exception as e:
-        print(e)
+        logger.error(e)
 
-
-@dp.message(F.text == "На неделю")
-async def whole_week(message: types.Message):
-    if await check_cooldown(message, "На неделю"):
-        return
-    user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
-    generate_weekly_schedule(user_id)
-
-    current_dir = os.getcwd()
-    image_path = os.path.join(current_dir, "images", f"weekly_schedule_{user_id}.png")
-
-    try:
-        if os.path.exists(image_path):
-            image = FSInputFile(image_path)
-            await message.answer_photo(photo=image)
-        else:
-            await message.answer("Ошибка отправки фото")
-    except Exception as e:
-        await message.answer(f"Ошибка отправки фото")
-    finally:
-        cleanup_files(current_dir, user_id)
-
-@dp.message(F.text == "На следующую неделю")
-async def whole_week(message: types.Message):
-    if await check_cooldown(message, "На следующую неделю"):
-        return
-    user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
-    generate_weekly_schedule(str(user_id), next_week=True)
-
-    current_dir = os.getcwd()
-    image_path = os.path.join(current_dir, "images", f"weekly_schedule_{user_id}.png")
-
-    try:
-        if os.path.exists(image_path):
-            image = FSInputFile(image_path)
-            await message.answer_photo(photo=image)
-        else:
-            await message.answer("Ошибка отправки фото")
-    except Exception as e:
-        await message.answer(f"Ошибка отправки фото")
-    finally:
-        cleanup_files(current_dir, user_id)
 
 @dp.message()
 async def process_registration(message: types.Message):
     user_id = message.from_user.id
-    user.set_user_id(user_id)
-    login, password = get_log_pass()
-    settings.update_credentials(login, password)
+    if is_user_exists(user_id):
+        await message.answer("Вы уже зарегистрированы")
+        return
 
-    if user_id in registration_data:
-        step = registration_data[user_id]["step"]
-        if step == "login":
-            registration_data[user_id]["login"] = message.text
-            registration_data[user_id]["step"] = "password"
-            await message.answer("Теперь введите ваш пароль:")
-        elif step == "password":
-            password = message.text
-            register_user(user_id, registration_data[user_id]["login"], password)
-            await message.answer("Вы успешно зарегистрированы!")
-            del registration_data[user_id]
-            await cmd_start(message)
-async def startup(dp: Dispatcher):
-    await schedule_homework_notifications()
-    await schedule_daily_message()
-    await dp.start_polling(bot)
+    if user_id not in registration_data:
+        registration_data[user_id] = {"step": "login"}
+        await message.answer("Введите ваш логин:")
+        return
 
+    step = registration_data[user_id]["step"]
+
+    if step == "login":
+        registration_data[user_id]["login"] = message.text
+        registration_data[user_id]["step"] = "password"
+        await message.answer("Теперь введите ваш пароль:")
+
+    elif step == "password":
+        login = registration_data[user_id]["login"]
+        password = message.text
+        create_user(user_id, login, password)
+        await message.answer("Вы успешно зарегистрированы!")
+        del registration_data[user_id]
+        await cmd_start(message)
+
+        logger.info(f"Пользователь {user_id} создан")
+        logger.debug(f"Логин: {login}")
+
+
+def schedule_jobs():
+    try:
+        # всегда replace_existing=True чтобы не дублировать джобы
+        scheduler.add_job(send_overdue_homework_to_users,
+                          CronTrigger(hour=19, minute=0),
+                          id="homework_notify",
+                          replace_existing=True)
+        scheduler.add_job(send_schedule_to_users,
+                          CronTrigger(day_of_week='mon-fri', hour=settings.NOTIFY_HOUR, minute=settings.NOTIFY_MINUTE),
+                          id="daily_message",
+                          replace_existing=True)
+
+        if not scheduler.running:
+            scheduler.start()
+            logger.info("APScheduler started and jobs scheduled")
+    except Exception as e:
+        logger.exception("schedule_jobs error: %s", e)
+
+async def startup():
+    logger.info("Запуск: ensure_tables_exist -> schedule_jobs -> polling (если есть токен)")
+    schedule_jobs()
+    if bot is None:
+        logger.warning("Bot token отсутствует — пропускаем dp.start_polling (бот в ограниченном режиме).")
+        while True:
+            await asyncio.sleep(3600)
+    else:
+        await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, stream=sys.stdout)
-    loop = asyncio.get_event_loop()
-    loop.run_until_complete(startup(dp))
+
+    try:
+        asyncio.run(startup())
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("Shutting down")
+    finally:
+        try:
+            if scheduler.running:
+                scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+    image_executor.shutdown(wait=False)
+
+
+
+@dp.callback_query(lambda c: c.data.startswith("toggle_"))
+async def toggle_notifications(callback_query: types.CallbackQuery):
+    telegram_id = callback_query.from_user.id
+
+    new_receive_schedule = callback_query.data.split("_")[1] == "True"
+
+    user = get_user_by_telegram_id(telegram_id)
+
+    if user:
+        update_notifications(user["id"], new_receive_schedule)
+
+    await callback_query.answer(
+        f"Уведомления {'включены' if new_receive_schedule else 'выключены'}"
+    )
+
+    await bot.delete_message(
+        chat_id=telegram_id,
+        message_id=callback_query.message.message_id
+    )
+
+    if not is_user_exists(telegram_id):
+        warning = "⚠️ Внимание: Вы не зарегистрированы. Некоторые функции могут быть недоступны.\n\n"
+        keyboard = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="Зарегистрироваться")]],
+            resize_keyboard=True
+        )
+    else:
+        warning = ""
+        keyboard = ReplyKeyboardMarkup(
+            keyboard=[
+                [KeyboardButton(text="Расписание")],
+                [KeyboardButton(text="Профиль")]
+            ],
+            resize_keyboard=True
+        )
+
+    await bot.send_message(
+        chat_id=telegram_id,
+        text=f"{warning}Настройки уведомлений изменены, выберите опцию:",
+        reply_markup=keyboard
+    )
