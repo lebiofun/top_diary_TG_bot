@@ -25,11 +25,10 @@ from db.repositories.user_settings import (get_receive_schedule,notify_user,get_
 from db.repositories.users import (create_user,
                                    get_user_credentials,
                                    get_user_id,
-
                                    delete_user,
+                                   is_user_registered,)
 
-                                   is_user_registered,
-                                   )
+from db.services.backup_service import create_backup
 
 from app.parserdata import (generate_weekly_schedule,
                             generate_day_schedule,
@@ -52,7 +51,7 @@ from app.logger import logger
 
 bot_token = getattr(settings, "TOKEN", None) or os.getenv("TOKEN") or os.getenv("BOT_TOKEN")
 if not bot_token:
-    logger.warning("BOT_TOKEN not found — бот будет работать в ограниченном режиме (без polling).")
+    logger.warning("BOT_TOKEN not found — бот будет работать в ограниченном режиме")
     bot = None
     dp = Dispatcher()
 else:
@@ -322,10 +321,10 @@ async def schedule_menu(message: types.Message):
 @dp.message(F.text == "Темы")
 async def theme_menu(message: types.Message):
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Тема 1 (синяя)", callback_data="theme_1")],
-        [InlineKeyboardButton(text="Тема 2 (фиолетовая)", callback_data="theme_2")],
-        [InlineKeyboardButton(text="Тема 3 (лаймовая)", callback_data="theme_3")],
-        [InlineKeyboardButton(text="Тема 4 (дефолт)", callback_data="theme_4")]
+        [InlineKeyboardButton(text="Тема 1 (дефолт)", callback_data="theme_0")],
+        [InlineKeyboardButton(text="Тема 2 (фиолетовая)", callback_data="theme_1")],
+        [InlineKeyboardButton(text="Тема 3 (лаймовая)", callback_data="theme_2")],
+        [InlineKeyboardButton(text="Тема 4 (синея)", callback_data="theme_3")]
     ])
     await message.answer("Выберите тему оформления:", reply_markup=keyboard)
 
@@ -590,7 +589,6 @@ async def send_overdue_homework(bot, user_id):
     homework_list = await get_user_homework(user_id)
     if not homework_list:
         return
-
     today = datetime.today().date()
     overdue = [
         hw for hw in homework_list
@@ -605,6 +603,7 @@ async def send_overdue_homework(bot, user_id):
     os.makedirs(output_dir, exist_ok=True)
     output_file = os.path.join(output_dir, f"overdue_{user_id}.png")
     await run_blocking_in_process(create_homework_image, overdue, output_file, user_id=user_id)
+
 
     if os.path.exists(output_file):
         try:
@@ -635,7 +634,6 @@ async def test_homework_notify(message: types.Message):
     output_file = os.path.join(output_dir, f"homework_{user_id}.png")
 
     try:
-        # days_before=3 → покажет ДЗ, дедлайн которых через ≤3 дня
         image_path = await run_blocking_in_process(create_homework_image, homework_data, output_file, days_before=3, limit=4, user_id=user_id)
         if not image_path or not os.path.exists(image_path):
             await message.answer("⚠️ Не удалось сгенерировать изображение ДЗ.")
@@ -662,14 +660,23 @@ async def send_schedule_to_users():
         await send_schedule(bot, user_id)
 
 async def send_overdue_homework_to_users():
-    if bot is None:
-        logger.warning("Skipping send_overdue_homework_to_users — bot not created (no token).")
-        return
-    user_ids = get_user_id()# Получаем список пользователей
+    logger.info("=== HOMEWORK JOB START ===")
+
+    user_ids = get_user_id()
+
+    logger.info("Users found: %s", user_ids)
 
     for user_id in user_ids:
+        logger.info("Processing user %s", user_id)
+
         if not get_receive_schedule(user_id):
+            logger.info("Notifications disabled for %s", user_id)
             continue
+
+        logger.info("Notifications enabled for %s", user_id)
+
+        await send_overdue_homework(bot, user_id)
+
 
 def cleanup_files(current_dir, user_id):
     try:
@@ -732,17 +739,24 @@ def schedule_jobs():
     try:
         # всегда replace_existing=True чтобы не дублировать джобы
         scheduler.add_job(send_overdue_homework_to_users,
-                          CronTrigger(hour=19, minute=0),
+                          CronTrigger(hour=settings.NOTIFY_HW_HOUR, minute=settings.NOTIFY_HW_MINUTE),
                           id="homework_notify",
                           replace_existing=True)
+
         scheduler.add_job(send_schedule_to_users,
                           CronTrigger(day_of_week='mon-fri', hour=settings.NOTIFY_HOUR, minute=settings.NOTIFY_MINUTE),
                           id="daily_message",
                           replace_existing=True)
 
+        scheduler.add_job(
+            create_backup,
+            CronTrigger(hour=3, minute=0),
+            id="db_backup",
+            replace_existing=True)
+
         if not scheduler.running:
             scheduler.start()
-            logger.info("APScheduler started and jobs scheduled")
+            logger.info("Jobs: %s", scheduler.get_jobs())
     except Exception as e:
         logger.exception("schedule_jobs error: %s", e)
 
@@ -755,23 +769,6 @@ async def startup():
             await asyncio.sleep(3600)
     else:
         await dp.start_polling(bot)
-
-if __name__ == "__main__":
-
-    try:
-        asyncio.run(startup())
-    except (KeyboardInterrupt, SystemExit):
-        logger.info("Shutting down")
-    finally:
-        try:
-            if scheduler.running:
-                scheduler.shutdown(wait=False)
-        except Exception:
-            pass
-    image_executor.shutdown(wait=False)
-
-
-
 @dp.callback_query(lambda c: c.data.startswith("toggle_"))
 async def toggle_notifications(callback_query: types.CallbackQuery):
     telegram_id = callback_query.from_user.id
@@ -813,3 +810,20 @@ async def toggle_notifications(callback_query: types.CallbackQuery):
         text=f"{warning}Настройки уведомлений изменены, выберите опцию:",
         reply_markup=keyboard
     )
+
+if __name__ == "__main__":
+
+    try:
+        asyncio.run(startup())
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("Shutting down")
+    finally:
+        try:
+            if scheduler.running:
+                scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+    image_executor.shutdown(wait=False)
+
+
+

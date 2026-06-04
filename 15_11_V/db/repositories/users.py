@@ -88,10 +88,9 @@ def register_user(telegram_id, login, password):
 def get_user_id():
     with get_connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT user_id FROM users WHERE notification = true")
+            cursor.execute("SELECT u.telegramid FROM users u JOIN user_settings s ON u.id = s.user_id WHERE s.notification = true")
             rows = cursor.fetchall()
-            userids = [row[0]for row in rows]
-            return userids
+            return [row[0] for row in rows]
 
 def login_password(telegram_id):
     user_id = get_user_id_by_telegram_id(telegram_id)

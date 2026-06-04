@@ -2,7 +2,7 @@ from __future__ import annotations
 import os
 from PIL import Image, ImageDraw, ImageFont
 from datetime import datetime, timedelta
-from app.settings import settings,themes
+from app.settings import settings, themes
 
 auto_date = False
 import re
@@ -22,31 +22,31 @@ from db.services.auth_service import refresh_token
 async def get_current_group_id(session, token, telegram_id: int):
     url = "https://msapi.top-academy.ru/api/v2/settings/user-info"
     headers = {
-        'accept': 'application/xml',
-        'authorization': f'Bearer {token}',
-        'Referer': 'https://journal.top-academy.ru/ru/main/schedule/page/index',
-        'User-Agent': 'Mozilla/5.0'
+        "accept": "application/xml",
+        "authorization": f"Bearer {token}",
+        "Referer": "https://journal.top-academy.ru/ru/main/schedule/page/index",
+        "User-Agent": "Mozilla/5.0"
     }
 
     response = session.get(url, headers=headers)
-    logger.info(f"status user-info: {response.status_code}")
+    logger.info("status user-info: %s", response.status_code)
 
     if response.status_code == 401:
-        logger.error("⚠️ Токен истёк, пробуем обновить...")
+        logger.error("Токен истёк, пробуем обновить...")
         token = refresh_token(telegram_id)
         if not token:
-            logger.warning("❌ Не удалось обновить токен")
+            logger.warning("Не удалось обновить токен")
             return None
-        headers['authorization'] = f'Bearer {token}'
+        headers["authorization"] = f"Bearer {token}"
         response = session.get(url, headers=headers)
 
     if not response.ok:
-        logger.error("Ошибка получения user-info:", response.status_code, response.text[:300])
+        logger.error("Ошибка получения user-info: %s %s", response.status_code, response.text[:300])
         return None
 
     try:
         root = ET.fromstring(response.text)
-        group_id_element = root.find('current_group_id')
+        group_id_element = root.find("current_group_id")
         if group_id_element is not None:
             group_id = group_id_element.text
             logger.debug("current_group_id = %s", group_id)
@@ -55,7 +55,7 @@ async def get_current_group_id(session, token, telegram_id: int):
             logger.warning("Тег current_group_id не найден")
             return None
     except ET.ParseError as e:
-        logger.error("Ошибка парсинга XML:", e)
+        logger.error("Ошибка парсинга XML: %s", e)
         return None
 
 def clean_xml_text(xml_text: str) -> str:
@@ -75,20 +75,20 @@ async def fetch_page(session, token, group_id, page, status=3, hw_type=0):
     async with session.get(url, headers=headers) as response:
         text = await response.text()
         if response.status != 200:
-            logger.error(f"❌ страница {page} -> ошибка {response.status}")
+            logger.error(f"страница {page} -> ошибка {response.status}")
             return []
         if not text.strip().startswith('<?xml'):
-            logger.warning(f"⚠️ страница {page} -> не XML (возможно Cloudflare)")
+            logger.warning(f"страница {page} -> не XML (возможно Cloudflare)")
             return []
         try:
             cleaned = clean_xml_text(text)
             root = ET.fromstring(cleaned)
             items = root.findall("item")
             hw_list = [{child.tag: (child.text or "").strip() for child in item} for item in items]
-            logger.info(f"✅ страница {page}: {len(hw_list)} элементов")
+            logger.info(f"страница {page}: {len(hw_list)} элементов")
             return hw_list
         except ET.ParseError as e:
-            logger.warning(f"⚠️ страница {page}: ошибка XML {e}")
+            logger.warning(f"страница {page}: ошибка XML {e}")
             return []
 
 
@@ -98,7 +98,7 @@ async def fetch_all_homework(token, group_id, max_pages=20):
                  for page in range(1, max_pages + 1)]
         results = await asyncio.gather(*tasks)
         all_hw = [hw for sublist in results for hw in sublist]
-        logger.debug(f"\n💾 Всего собрано: {len(all_hw)} ДЗ")
+        logger.debug(f"\nВсего собрано: {len(all_hw)} ДЗ")
         return all_hw
 
 def process_homework_data(homework_list):
@@ -124,12 +124,12 @@ async def get_user_homework(telegram_id: int, max_pages=10):
     session = requests.Session()
     token = refresh_token(telegram_id)
     if not token:
-        logger.error("❌ Не удалось получить токен")
+        logger.error("Не удалось получить токен")
         return []
 
-    group_id = get_current_group_id(session, token)
+    group_id = await get_current_group_id(session, token, telegram_id)
     if not group_id:
-        logger.error("❌ Не удалось получить group_id")
+        logger.error("Не удалось получить group_id")
         return []
 
     all_hw = await fetch_all_homework(token, group_id, max_pages=max_pages)
@@ -191,11 +191,11 @@ def create_homework_image(homework_data,output_file,days_before=0,limit=4,user_i
 
         if user:
             settings_data = get_settings(user["id"])
-            theme_id = settings_data[2] if settings_data else 4
+            theme_id = settings_data[2] if settings_data else 0
         else:
-            theme_id = 4
+            theme_id = 0
     else:
-        theme_id = 4
+        theme_id = 0
 
     theme = themes[theme_id]
 
@@ -229,7 +229,7 @@ def create_homework_image(homework_data,output_file,days_before=0,limit=4,user_i
     for hw in homework_data:
         logger.debug(hw.get("completion_time"))
     for hw in filtered:
-        logger.info("✅", hw.get("completion_time"), hw.get("fio_teach"))
+        logger.info(hw.get("completion_time"), hw.get("fio_teach"))
 
     if not filtered:
         logger.warning("Нет ДЗ подходящих под условия фильтрации.")
@@ -334,11 +334,11 @@ def create_schedule_image(schedule_data, output_file, user_id=None):
 
         if user:
             settings_data = get_settings(user["id"])
-            theme_id = settings_data[2] if settings_data else 4
+            theme_id = settings_data[2] if settings_data else 0
         else:
-            theme_id = 4
+            theme_id = 0
     else:
-        theme_id = 4
+        theme_id = 0
 
     theme = themes[theme_id]
 
@@ -353,7 +353,7 @@ def create_schedule_image(schedule_data, output_file, user_id=None):
     if schedule_data:
         date = schedule_data[0]['date']
         weekday = get_weekday(date)
-        width, height = 1080, 350 * len(schedule_data)
+        width, height = 1080, 350 * len(schedule_data) + 80
     else:
         date = None
         weekday = ""
@@ -415,6 +415,19 @@ def create_schedule_image(schedule_data, output_file, user_id=None):
     image.save(output_file)
 
 
+def clean_schedule_data(schedule_data: list) -> list:
+    cleaned_data = []
+
+    for lesson in schedule_data:
+        teacher = lesson.get("teacher", "")
+        subject = lesson.get("subject", "")
+
+        if "Преподаватель практика3" in teacher and "Преддипломная практика" in subject:
+            continue
+
+        cleaned_data.append(lesson)
+
+    return cleaned_data
 
 def generate_day_schedule(input_date, telegram_id: int):
     token = refresh_token(telegram_id)
@@ -422,10 +435,12 @@ def generate_day_schedule(input_date, telegram_id: int):
         logger.error("Не удалось получить токен")
         return
 
-    day_schedule = fetch_schedule(token, input_date)
-    if not day_schedule:
+    raw_day_schedule = fetch_schedule(token, input_date)
+    if not raw_day_schedule:
         logger.warning(f"Не удалось получить расписание для {input_date}")
         return
+
+    day_schedule = clean_schedule_data(raw_day_schedule)
 
     directory = './SelectSchedule/'
     file_name_base = f"schedule_{input_date}"
@@ -446,11 +461,11 @@ def create_for_week_schedule_image(schedule_data, image, day_name, user_id=None,
 
         if user:
             settings_data = get_settings(user["id"])
-            theme_id = settings_data[2] if settings_data else 4
+            theme_id = settings_data[2] if settings_data else 3
         else:
-            theme_id = 4
+            theme_id = 3
     else:
-        theme_id = 4
+        theme_id = 3
 
     theme = themes[theme_id]
 
@@ -459,7 +474,7 @@ def create_for_week_schedule_image(schedule_data, image, day_name, user_id=None,
     outline_color = theme['outline']
     header_fill_color = theme['header_fill']
     header_text_color = theme['header_text_color']
-    logger.debug("тема пользователя : %s",user_id ,theme_id)
+    logger.debug("тема пользователя : %s, тема: %s", user_id, theme_id)
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
     font_path = os.path.join(BASE_DIR, "fonts", "ARIAL.TTF")
     draw = ImageDraw.Draw(image)
@@ -554,8 +569,7 @@ def get_week_schedule(token, next_week=False):
         week_schedule[day_name] = day_schedule if day_schedule else []
 
         save_to_json(week_schedule[day_name], file_name)
-        logger.debug(
-            f"Расписание для {day_name} сохранено в ./schedule/{file_name}")
+        logger.debug(f"Расписание для {day_name} сохранено в ./schedule/{file_name}")
 
     return week_schedule
 def load_schedule_from_json(file_path):
@@ -576,10 +590,6 @@ def generate_weekly_schedule(telegram_id, schedule_folder='./images/', schedule_
     theme = themes[theme_id]
 
     background_color = theme['background']
-    text_color = theme['text']
-    outline_color = theme['outline']
-    header_fill_color = theme['header_fill']
-    header_text_color = theme['header_text_color']
 
     token = refresh_token(telegram_id)
     get_week_schedule(token,next_week)
@@ -591,34 +601,36 @@ def generate_weekly_schedule(telegram_id, schedule_folder='./images/', schedule_
     if not os.path.exists(schedule_folder):
         os.makedirs(schedule_folder)
 
-    today = datetime.today()
-    base_date = today - timedelta(days=today.weekday())
-
-    day_width = 1080 // 3 * 2
-    day_height = 1500
-
     days_of_week = ['Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница']
 
-    weekly_image = Image.new('RGB', (day_width * len(days_of_week), day_height), color=(background_color))
+    weekly_schedules_data = []
+    max_lessons = 0
 
-    for i, day_name in enumerate(days_of_week):
-        current_date = base_date + timedelta(days=i)
-        current_date_str = current_date.strftime("%Y-%m-%d")
-
+    for i in range(len(days_of_week)):
         json_file_path = os.path.join(schedule_directory, f'schedule_{i + 1}.json')
         if os.path.exists(json_file_path):
-            daily_schedule_data = load_schedule_from_json(json_file_path)
+            raw_data = load_schedule_from_json(json_file_path)
+            daily_schedule_data = clean_schedule_data(raw_data)
         else:
-            logger.warning(f"Файл {json_file_path} не найден. Используется пустое расписание для {current_date_str}")
+            logger.warning(f"Файл {json_file_path} не найден. Используется пустое расписание")
             daily_schedule_data = []
 
-        daily_image = Image.new('RGB', (day_width, day_height), color=(background_color))
+        weekly_schedules_data.append(daily_schedule_data)
+
+        if len(daily_schedule_data) > max_lessons:
+            max_lessons = len(daily_schedule_data)
+
+    lessons_count_for_height = max(1, max_lessons)
+    day_width = 1080 // 3 * 2
+    day_height = 120 + (lessons_count_for_height * 320) + 20
+
+    weekly_image = Image.new('RGB', (day_width * len(days_of_week), day_height), color=background_color)
+
+    for i, day_name in enumerate(days_of_week):
+        daily_schedule_data = weekly_schedules_data[i]
+        daily_image = Image.new('RGB', (day_width, day_height), color=background_color)
         create_for_week_schedule_image(daily_schedule_data, daily_image, day_name, telegram_id, next_week)
         weekly_image.paste(daily_image, (i * day_width, 0))
-
-        day_output_file = os.path.join(schedule_folder, f'schedule_{telegram_id}_{current_date_str}.png')
-        daily_image.save(day_output_file)
-        logger.info(f"Файл изображения {day_output_file} успешно создан.")
 
     output_file = os.path.join(schedule_folder, f'weekly_schedule_{telegram_id}.png')
     weekly_image.save(output_file)
