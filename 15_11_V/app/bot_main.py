@@ -24,7 +24,7 @@ from db.repositories.user_settings import (get_receive_schedule,notify_user,get_
                                    set_homework_notify,set_user_theme)
 from db.repositories.users import (create_user,
                                    get_user_credentials,
-                                   get_user_id,
+                                   get_telegram_id,
                                    delete_user,
                                    is_user_registered,)
 
@@ -571,19 +571,19 @@ async def confirm_delete_account(callback_query: types.CallbackQuery):
     else:
         await callback_query.message.edit_text("Удаление отменено.")
 
-async def send_schedule(bot: Bot, user_id: int):
+async def send_schedule(bot: Bot, telegram_id: int):
     today = (datetime.now()).strftime('%Y-%m-%d')
 
-    image_path = generate_day_schedule(today)
+    image_path = generate_day_schedule(today, telegram_id=telegram_id)
     if image_path and os.path.exists(image_path):
         image = FSInputFile(image_path)
-        await bot.send_photo(chat_id=user_id, photo=image, disable_notification=True)
+        await bot.send_photo(chat_id=telegram_id, photo=image, disable_notification=True)
         json_path = image_path.rsplit('.', 1)[0] + '.json'
         if os.path.exists(json_path):
             os.remove(image_path)
             os.remove(json_path)
     else:
-        await bot.send_message(chat_id=user_id, text="Извините, не удалось сгенерировать расписание.", disable_notification=True)
+        await bot.send_message(chat_id=telegram_id, text="Извините, не удалось сгенерировать расписание.", disable_notification=True)
 
 async def send_overdue_homework(bot, user_id):
     homework_list = await get_user_homework(user_id)
@@ -655,14 +655,14 @@ async def send_schedule_to_users():
     today = datetime.now()
     if today.weekday() >= 5:  # 5 = Saturday, 6 = Sunday
         return
-    user_ids = get_user_id()  # Получаем список пользователей
-    for user_id in user_ids:
-        await send_schedule(bot, user_id)
+    telegram_ids = get_telegram_id()  # Получаем список пользователей
+    for telegram_id in telegram_ids:
+        await send_schedule(bot, telegram_id)
 
 async def send_overdue_homework_to_users():
     logger.info("=== HOMEWORK JOB START ===")
 
-    user_ids = get_user_id()
+    user_ids = get_telegram_id()
 
     logger.info("Users found: %s", user_ids)
 

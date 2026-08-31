@@ -161,8 +161,7 @@ def parse_schedule(api_response_content):
 
 def fetch_schedule(token, date):
     session = requests.Session()
-    payload = {"application_key": "6a56a5df2667e65aab73ce76d1dd737f7d1faef9c52e8b8c55ac75f565d8e8a6",
-               'username': settings.LOGIN, 'password': settings.PASSWORD}
+
     headers = {
         'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
         'cookie': '_ym_uid=1720006288284803679; _ym_d=1720006288; _gid=GA1.2.1008567752.1725814415; AMP_MKTG_374706fa2b=JTdCJTdE; AMP_374706fa2b=JTdCJTIyZGV2aWNlSWQlMjIlM0ElMjI1ZDQ0YzViNS02YjJjLTQ2Y2QtOTllZi1jZWI1ZWFjZThjMjAlMjIlMkMlMjJ1c2VySWQlMjIlM0ElMjIxMTZfX1pyYXpoX2JsNTglMjIlMkMlMjJzZXNzaW9uSWQlMjIlM0ExNzI2NTE2ODQ1OTQ1JTJDJTIyb3B0T3V0JTIyJTNBZmFsc2UlN0Q=; _ym_isad=1; cf_chl_rc_ni=1; cf_clearance=_.YQUdI.JMlakXCm7H6VCauwSF5ijAudr9I8_MZz42o-1726600218-1.2.1.1-7AuVjd88KfK.Fo0W1em4zdcl849gZ5hNB8l.mI86Xj8YyyBfJnh0Xnc.xQZ5uWtfdeoEwtZZiHppcEQkfZfgiPgXHXJkAOLokcgTVWoDpb42Wrce7vUGSp.gqTLyOF21SbQp7odgCh._h666yq8OelaXi3pjhk5_3dDNtMTIjqphiSPFdQzqZrhw0jHNDw9H_Va5MZMZBdTyhWay3Eku_jVEW0XLylViqefdmoKh9IFUWwXLfrBgjS.5.XXXp_if6bbguODBXgBywIK_jyEDljGCagu8P46H.8QRecVo6gMpYos1_e0weI6Ug08e7y.80QPgV_s19SfcX.TYklYsQP3ztXnXG0XcfM.iDynRoF66JQd0om2Gj6Q4l3559wfXRE1nD0pJ6VzkCm3a.6Lt6REIFr8wQKiguJFvXL85enQ; _ga_4T527SXN5B=GS1.1.1726600205.76.1.1726600219.0.0.0; _ga=GA1.1.1836892063.1720006286',
@@ -461,11 +460,11 @@ def create_for_week_schedule_image(schedule_data, image, day_name, user_id=None,
 
         if user:
             settings_data = get_settings(user["id"])
-            theme_id = settings_data[2] if settings_data else 3
+            theme_id = settings_data[2] if settings_data else 0
         else:
-            theme_id = 3
+            theme_id = 0
     else:
-        theme_id = 3
+        theme_id = 0
 
     theme = themes[theme_id]
 
@@ -581,11 +580,11 @@ def generate_weekly_schedule(telegram_id, schedule_folder='./images/', schedule_
 
         if user:
             settings_data = get_settings(user["id"])
-            theme_id = settings_data[2] if settings_data else 4
+            theme_id = settings_data[2] if settings_data else 0
         else:
-            theme_id = 4
+            theme_id = 0
     else:
-        theme_id = 4
+        theme_id = 0
 
     theme = themes[theme_id]
 

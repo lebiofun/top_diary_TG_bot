@@ -85,7 +85,7 @@ def register_user(telegram_id, login, password):
 
 
 
-def get_user_id():
+def get_telegram_id():
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("SELECT u.telegramid FROM users u JOIN user_settings s ON u.id = s.user_id WHERE s.notification = true")

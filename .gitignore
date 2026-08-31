@@ -7,3 +7,6 @@
 /15_11_V/SelectSchedule
 /15_11_V/images
 .DS_Store
+/15_11_V/db/services/__pycache__
+/15_11_V/db/repositories/__pycache__
+/15_11_V/db/__pycache__
